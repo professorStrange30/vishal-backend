@@ -7,7 +7,7 @@ load_dotenv(BASE_DIR / ".env")
 
 DATABASE_URL = os.getenv(
     "DATABASE_URL",
-    os.getenv("DB_URL", "postgresql+psycopg2://postgres:123456@localhost:5432/callvault"),
+    os.getenv("DB_URL", "postgresql://callvault_user:z0wmWLuiqqecAEp7wPFA21Tu3AZKlczY@dpg-dcfp1ss0916s73br4j50-a/callvault"),
 )
 SECRET_KEY = os.getenv("SECRET_KEY", "change_me_to_a_long_random_secret_key")
 RECORDING_ENCRYPTION_KEY = os.getenv("RECORDING_ENCRYPTION_KEY", "")
