@@ -2,11 +2,14 @@ from datetime import datetime, timezone
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     Column,
     DateTime,
     ForeignKey,
     Integer,
     String,
+    Text,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import relationship
 
@@ -123,3 +126,39 @@ class AuditLog(Base):
     target_type = Column(String(64), nullable=False)
     target_id = Column(Integer, nullable=True)
     created_at = Column(DateTime, nullable=False, default=utcnow)
+
+
+class ChatThread(Base):
+    """Strictly two-person direct chat thread between user_one_id and user_two_id."""
+
+    __tablename__ = "chat_threads"
+    __table_args__ = (
+        UniqueConstraint("user_one_id", "user_two_id", name="uq_chat_thread_pair"),
+        CheckConstraint("user_one_id < user_two_id", name="ck_chat_thread_pair_order"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_one_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_two_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    created_at = Column(DateTime, nullable=False, default=utcnow)
+    updated_at = Column(DateTime, nullable=False, default=utcnow)
+
+    user_one = relationship("User", foreign_keys=[user_one_id])
+    user_two = relationship("User", foreign_keys=[user_two_id])
+    messages = relationship("ChatMessage", back_populates="thread", cascade="all, delete-orphan")
+
+
+class ChatMessage(Base):
+    __tablename__ = "chat_messages"
+
+    id = Column(Integer, primary_key=True, index=True)
+    thread_id = Column(Integer, ForeignKey("chat_threads.id", ondelete="CASCADE"), nullable=False, index=True)
+    sender_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    recipient_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    body = Column(Text, nullable=False)
+    is_read = Column(Boolean, nullable=False, default=False)
+    read_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=utcnow, index=True)
+
+    thread = relationship("ChatThread", back_populates="messages")
+    sender = relationship("User", foreign_keys=[sender_id])

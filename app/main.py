@@ -45,6 +45,8 @@ from app.database import engine, ensure_schema, get_db
 from app.models import (
     AuditLog,
     Call,
+    ChatMessage,
+    ChatThread,
     Consent,
     PasswordReset,
     Recording,
@@ -1078,3 +1080,251 @@ def admin_audit_logs(
         }
         for l in logs
     ]
+
+
+# ---------------- 1-on-1 Two-Person Chat Endpoints ----------------
+class ChatMessageIn(BaseModel):
+    body: str
+
+
+def _ser_chat_message(m: ChatMessage) -> dict:
+    return {
+        "id": m.id,
+        "thread_id": m.thread_id,
+        "sender_id": m.sender_id,
+        "recipient_id": m.recipient_id,
+        "body": m.body,
+        "is_read": bool(m.is_read),
+        "read_at": iso(m.read_at),
+        "created_at": iso(m.created_at),
+    }
+
+
+def _thread_peer(t: ChatThread, me_id: int) -> Optional[User]:
+    return t.user_two if t.user_one_id == me_id else t.user_one
+
+
+def _ser_chat_thread(
+    t: ChatThread,
+    me_id: int,
+    last_msg: Optional[ChatMessage],
+    unread_count: int,
+) -> dict:
+    peer = _thread_peer(t, me_id)
+    return {
+        "id": t.id,
+        "peer": user_json(peer) if peer else None,
+        "last_message": last_msg.body if last_msg else None,
+        "last_message_sender_id": last_msg.sender_id if last_msg else None,
+        "last_message_at": iso(last_msg.created_at) if last_msg else iso(t.updated_at),
+        "unread_count": unread_count,
+        "created_at": iso(t.created_at),
+        "updated_at": iso(t.updated_at),
+    }
+
+
+def _get_authorized_thread(db: Session, thread_id: int, user_id: int) -> ChatThread:
+    thread = (
+        db.query(ChatThread)
+        .options(joinedload(ChatThread.user_one), joinedload(ChatThread.user_two))
+        .filter(ChatThread.id == thread_id)
+        .first()
+    )
+    if not thread:
+        raise HTTPException(status_code=404, detail="Chat thread not found")
+    if user_id not in (thread.user_one_id, thread.user_two_id):
+        raise HTTPException(status_code=403, detail="Only the two participants can access this chat")
+    return thread
+
+
+def _thread_summary_maps(db: Session, thread_ids: List[int], me_id: int):
+    if not thread_ids:
+        return {}, {}
+    unread_rows = (
+        db.query(ChatMessage.thread_id, func.count(ChatMessage.id))
+        .filter(
+            ChatMessage.thread_id.in_(thread_ids),
+            ChatMessage.recipient_id == me_id,
+            ChatMessage.is_read.is_(False),
+        )
+        .group_by(ChatMessage.thread_id)
+        .all()
+    )
+    unread_map = {tid: int(cnt) for tid, cnt in unread_rows}
+
+    latest_ids_rows = (
+        db.query(func.max(ChatMessage.id))
+        .filter(ChatMessage.thread_id.in_(thread_ids))
+        .group_by(ChatMessage.thread_id)
+        .all()
+    )
+    latest_ids = [r[0] for r in latest_ids_rows if r[0] is not None]
+    last_msg_map = {}
+    if latest_ids:
+        for msg in db.query(ChatMessage).filter(ChatMessage.id.in_(latest_ids)).all():
+            last_msg_map[msg.thread_id] = msg
+    return last_msg_map, unread_map
+
+
+@app.get("/api/chat/unread-count")
+def chat_unread_count(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    count = (
+        db.query(func.count(ChatMessage.id))
+        .filter(ChatMessage.recipient_id == user.id, ChatMessage.is_read.is_(False))
+        .scalar()
+        or 0
+    )
+    return {"unread_count": int(count)}
+
+
+@app.get("/api/chat/contacts")
+def chat_contacts(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    peers = db.query(User).filter(User.id != user.id).order_by(User.name.asc()).all()
+    if user.role == "user":
+        peers.sort(key=lambda p: (0 if p.role == "admin" else 1, (p.name or "").lower()))
+    else:
+        peers.sort(key=lambda p: (0 if p.role == "user" else 1, (p.name or "").lower()))
+
+    threads = (
+        db.query(ChatThread)
+        .filter(or_(ChatThread.user_one_id == user.id, ChatThread.user_two_id == user.id))
+        .all()
+    )
+    thread_by_peer = {
+        (t.user_two_id if t.user_one_id == user.id else t.user_one_id): t
+        for t in threads
+    }
+    last_msg_map, unread_map = _thread_summary_maps(db, [t.id for t in threads], user.id)
+
+    result = []
+    for p in peers:
+        t = thread_by_peer.get(p.id)
+        last_msg = last_msg_map.get(t.id) if t else None
+        unread = unread_map.get(t.id, 0) if t else 0
+        result.append(
+            {
+                **user_json(p),
+                "thread_id": t.id if t else None,
+                "last_message": last_msg.body if last_msg else None,
+                "last_message_at": iso(last_msg.created_at) if last_msg else None,
+                "unread_count": unread,
+            }
+        )
+    return result
+
+
+@app.get("/api/chat/threads")
+def list_chat_threads(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    threads = (
+        db.query(ChatThread)
+        .options(joinedload(ChatThread.user_one), joinedload(ChatThread.user_two))
+        .filter(or_(ChatThread.user_one_id == user.id, ChatThread.user_two_id == user.id))
+        .order_by(ChatThread.updated_at.desc())
+        .all()
+    )
+    last_msg_map, unread_map = _thread_summary_maps(db, [t.id for t in threads], user.id)
+    return [
+        _ser_chat_thread(t, user.id, last_msg_map.get(t.id), unread_map.get(t.id, 0))
+        for t in threads
+    ]
+
+
+@app.post("/api/chat/threads/with/{peer_id}")
+def get_or_create_chat_thread(
+    peer_id: int,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    if peer_id == user.id:
+        raise HTTPException(status_code=422, detail="Cannot start a chat with yourself")
+    peer = db.get(User, peer_id)
+    if not peer:
+        raise HTTPException(status_code=404, detail="Peer user not found")
+
+    u1, u2 = (user.id, peer_id) if user.id < peer_id else (peer_id, user.id)
+    thread = (
+        db.query(ChatThread)
+        .options(joinedload(ChatThread.user_one), joinedload(ChatThread.user_two))
+        .filter(ChatThread.user_one_id == u1, ChatThread.user_two_id == u2)
+        .first()
+    )
+    if not thread:
+        now = utcnow()
+        thread = ChatThread(user_one_id=u1, user_two_id=u2, created_at=now, updated_at=now)
+        db.add(thread)
+        try:
+            db.commit()
+            db.refresh(thread)
+        except IntegrityError:
+            db.rollback()
+            thread = (
+                db.query(ChatThread)
+                .filter(ChatThread.user_one_id == u1, ChatThread.user_two_id == u2)
+                .first()
+            )
+        thread = _get_authorized_thread(db, thread.id, user.id)
+
+    last_msg_map, unread_map = _thread_summary_maps(db, [thread.id], user.id)
+    return _ser_chat_thread(thread, user.id, last_msg_map.get(thread.id), unread_map.get(thread.id, 0))
+
+
+@app.get("/api/chat/threads/{thread_id}/messages")
+def get_chat_messages(
+    thread_id: int,
+    after_id: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=200),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    thread = _get_authorized_thread(db, thread_id, user.id)
+    qs = db.query(ChatMessage).filter(ChatMessage.thread_id == thread.id)
+    if after_id > 0:
+        qs = qs.filter(ChatMessage.id > after_id)
+    messages = qs.order_by(ChatMessage.id.asc()).limit(limit).all()
+
+    now = utcnow()
+    marked = False
+    for m in messages:
+        if m.recipient_id == user.id and not m.is_read:
+            m.is_read = True
+            m.read_at = now
+            marked = True
+    if marked:
+        db.commit()
+
+    last_msg_map, unread_map = _thread_summary_maps(db, [thread.id], user.id)
+    return {
+        "thread": _ser_chat_thread(thread, user.id, last_msg_map.get(thread.id), unread_map.get(thread.id, 0)),
+        "messages": [_ser_chat_message(m) for m in messages],
+    }
+
+
+@app.post("/api/chat/threads/{thread_id}/messages")
+def send_chat_message(
+    thread_id: int,
+    data: ChatMessageIn,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    body = (data.body or "").strip()
+    if not body:
+        raise HTTPException(status_code=422, detail="Message cannot be empty")
+    if len(body) > 4000:
+        raise HTTPException(status_code=422, detail="Message is too long (max 4000 characters)")
+
+    thread = _get_authorized_thread(db, thread_id, user.id)
+    recipient_id = thread.user_two_id if thread.user_one_id == user.id else thread.user_one_id
+    now = utcnow()
+    msg = ChatMessage(
+        thread_id=thread.id,
+        sender_id=user.id,
+        recipient_id=recipient_id,
+        body=body,
+        is_read=False,
+        created_at=now,
+    )
+    thread.updated_at = now
+    db.add(msg)
+    db.commit()
+    db.refresh(msg)
+    return _ser_chat_message(msg)
