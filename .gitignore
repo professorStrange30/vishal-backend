@@ -1,11 +1,26 @@
-﻿.env
+﻿# Environment
+.env
 .env.*
 !.env.example
-.venv/
+
+# Python
 venv/
+.venv/
 __pycache__/
-*.pyc
-build/
-.dart_tool/
+*.py[cod]
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+
+# Uploads
+uploads/
+app/uploads/
+
+# IDE
 .idea/
 .vscode/
+
+# Logs
+*.log
