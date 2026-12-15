@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import mimetypes
 import os
@@ -7,7 +8,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import List, Optional, Union
+from typing import Dict, List, Optional, Union
 
 from fastapi import (
     Depends,
@@ -19,9 +20,11 @@ from fastapi import (
     Query,
     Request,
     UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -37,11 +40,12 @@ from app.auth import (
     make_token,
     norm_phone,
     require_active_consent,
+    user_id_from_token,
     verify_password,
 )
 from app.config import ALLOWED_EXTENSIONS, CORS_ORIGINS, MAX_UPLOAD_SIZE, UPLOAD_DIR
 from app.crypto import encrypt_stream_to_file, iter_decrypted_range, plaintext_size
-from app.database import engine, ensure_schema, get_db
+from app.database import SessionLocal, engine, ensure_schema, get_db
 from app.models import (
     AuditLog,
     Call,
@@ -55,9 +59,68 @@ from app.models import (
     utcnow,
 )
 
+class _ChatConnectionManager:
+    """Tracks active WebSocket connections per user for real-time 1-on-1 chat."""
+
+    def __init__(self) -> None:
+        self._connections: Dict[int, Dict[WebSocket, asyncio.AbstractEventLoop]] = {}
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+
+    async def connect(self, user_id: int, ws: WebSocket) -> None:
+        await ws.accept()
+        loop = asyncio.get_running_loop()
+        self._loop = loop
+        self._connections.setdefault(user_id, {})[ws] = loop
+
+    def disconnect(self, user_id: int, ws: WebSocket) -> None:
+        conns = self._connections.get(user_id)
+        if not conns:
+            return
+        conns.pop(ws, None)
+        if not conns:
+            self._connections.pop(user_id, None)
+
+    async def send_to_user(self, user_id: int, payload: dict) -> None:
+        conns = list(self._connections.get(user_id, {}).items())
+        if not conns:
+            return
+        current_loop = asyncio.get_running_loop()
+        dead: List[WebSocket] = []
+        for ws, ws_loop in conns:
+            try:
+                if ws_loop is current_loop:
+                    await ws.send_json(payload)
+                elif not ws_loop.is_closed():
+                    asyncio.run_coroutine_threadsafe(ws.send_json(payload), ws_loop)
+                else:
+                    dead.append(ws)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.disconnect(user_id, ws)
+
+    def notify_from_sync(self, user_id: int, payload: dict) -> None:
+        conns = list(self._connections.get(user_id, {}).items())
+        for ws, ws_loop in conns:
+            if ws_loop.is_closed():
+                self.disconnect(user_id, ws)
+                continue
+            try:
+                asyncio.run_coroutine_threadsafe(ws.send_json(payload), ws_loop)
+            except Exception:
+                pass
+
+
+chat_ws_manager = _ChatConnectionManager()
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     ensure_schema()
+    chat_ws_manager.set_loop(asyncio.get_running_loop())
     yield
 
 
@@ -181,6 +244,29 @@ def write_audit(
         )
     )
     db.commit()
+
+
+_AUDIO_MIME_MAP = {
+    ".m4a": "audio/mp4",
+    ".mp4": "audio/mp4",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".aac": "audio/aac",
+    ".amr": "audio/amr",
+    ".3gp": "audio/3gpp",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+    ".flac": "audio/flac",
+    ".webm": "audio/webm",
+}
+
+
+def resolve_audio_mime(ext: str, content_type: Optional[str] = None) -> str:
+    ct = (content_type or "").split(";")[0].strip().lower()
+    if ct and ct not in ("application/octet-stream", "binary/octet-stream"):
+        return ct
+    norm_ext = ext.lower() if ext.startswith(".") else f".{ext.lower()}"
+    return _AUDIO_MIME_MAP.get(norm_ext) or mimetypes.guess_type(f"rec{norm_ext}")[0] or "audio/mp4"
 
 
 def resolve_recording_file(file_path: str) -> Path:
@@ -596,7 +682,7 @@ def upload_recording(
         duration=max(0, int(duration)),
         file_path=stored_rel,
         size=size,
-        mime_type=file.content_type or mimetypes.guess_type(f"rec{ext}")[0] or "audio/mp4",
+        mime_type=resolve_audio_mime(ext, file.content_type),
         upload_status="synced",
         consent_status=True,
         encrypted=True,
@@ -760,10 +846,10 @@ def stream_recording_audio(
         write_audit(db, user.id, "playback_recording", "recording", rec.id)
 
     file_size = rec.size if rec.size and rec.size > 0 else plaintext_size(full_path)
-    media_type = rec.mime_type or mimetypes.guess_type(full_path.name.removesuffix(".enc"))[0] or "audio/mp4"
-    safe_filename = re.sub(r"[^A-Za-z0-9._-]+", "_", rec.name or "recording")
     ext_suffix = full_path.name.removesuffix(".enc")
     ext = os.path.splitext(ext_suffix)[1] or ".m4a"
+    media_type = resolve_audio_mime(ext, rec.mime_type)
+    safe_filename = re.sub(r"[^A-Za-z0-9._-]+", "_", rec.name or "recording")
 
     base_headers = {
         "Accept-Ranges": "bytes",
@@ -815,8 +901,10 @@ def stream_recording_audio(
         )
 
     headers = {**base_headers, "Content-Length": str(file_size)}
+    if file_size == 0:
+        return Response(content=b"", status_code=200, media_type=media_type, headers=headers)
     return StreamingResponse(
-        iter_decrypted_range(full_path, 0, max(0, file_size - 1)),
+        iter_decrypted_range(full_path, 0, file_size - 1),
         status_code=200,
         media_type=media_type,
         headers=headers,
@@ -1268,6 +1356,68 @@ def get_or_create_chat_thread(
     return _ser_chat_thread(thread, user.id, last_msg_map.get(thread.id), unread_map.get(thread.id, 0))
 
 
+def _create_chat_message(
+    db: Session,
+    thread: ChatThread,
+    sender_id: int,
+    raw_body: str,
+) -> ChatMessage:
+    body = (raw_body or "").strip()
+    if not body:
+        raise HTTPException(status_code=422, detail="Message cannot be empty")
+    if len(body) > 4000:
+        raise HTTPException(status_code=422, detail="Message is too long (max 4000 characters)")
+
+    recipient_id = thread.user_two_id if thread.user_one_id == sender_id else thread.user_one_id
+    now = utcnow()
+    msg = ChatMessage(
+        thread_id=thread.id,
+        sender_id=sender_id,
+        recipient_id=recipient_id,
+        body=body,
+        is_read=False,
+        created_at=now,
+    )
+    thread.updated_at = now
+    db.add(msg)
+    db.commit()
+    db.refresh(msg)
+    return msg
+
+
+def _mark_messages_read_for_user(
+    db: Session,
+    thread_id: int,
+    reader_id: int,
+    messages: Optional[List[ChatMessage]] = None,
+) -> List[int]:
+    now = utcnow()
+    read_ids: List[int] = []
+    if messages is not None:
+        for m in messages:
+            if m.recipient_id == reader_id and not m.is_read:
+                m.is_read = True
+                m.read_at = now
+                read_ids.append(m.id)
+    else:
+        unread = (
+            db.query(ChatMessage)
+            .filter(
+                ChatMessage.thread_id == thread_id,
+                ChatMessage.recipient_id == reader_id,
+                ChatMessage.is_read.is_(False),
+            )
+            .all()
+        )
+        for m in unread:
+            m.is_read = True
+            m.read_at = now
+            read_ids.append(m.id)
+    if read_ids:
+        db.commit()
+    return read_ids
+
+
 @app.get("/api/chat/threads/{thread_id}/messages")
 def get_chat_messages(
     thread_id: int,
@@ -1282,15 +1432,25 @@ def get_chat_messages(
         qs = qs.filter(ChatMessage.id > after_id)
     messages = qs.order_by(ChatMessage.id.asc()).limit(limit).all()
 
-    now = utcnow()
-    marked = False
-    for m in messages:
-        if m.recipient_id == user.id and not m.is_read:
-            m.is_read = True
-            m.read_at = now
-            marked = True
-    if marked:
-        db.commit()
+    # Fast path for incremental polls with no new messages: avoid 3 extra summary queries.
+    if after_id > 0 and not messages:
+        return {
+            "thread": _ser_chat_thread(thread, user.id, None, 0),
+            "messages": [],
+        }
+
+    read_ids = _mark_messages_read_for_user(db, thread.id, user.id, messages)
+    if read_ids:
+        peer_id = thread.user_two_id if thread.user_one_id == user.id else thread.user_one_id
+        chat_ws_manager.notify_from_sync(
+            peer_id,
+            {
+                "type": "read",
+                "thread_id": thread.id,
+                "reader_id": user.id,
+                "message_ids": read_ids,
+            },
+        )
 
     last_msg_map, unread_map = _thread_summary_maps(db, [thread.id], user.id)
     return {
@@ -1306,25 +1466,105 @@ def send_chat_message(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ):
-    body = (data.body or "").strip()
-    if not body:
-        raise HTTPException(status_code=422, detail="Message cannot be empty")
-    if len(body) > 4000:
-        raise HTTPException(status_code=422, detail="Message is too long (max 4000 characters)")
-
     thread = _get_authorized_thread(db, thread_id, user.id)
-    recipient_id = thread.user_two_id if thread.user_one_id == user.id else thread.user_one_id
-    now = utcnow()
-    msg = ChatMessage(
-        thread_id=thread.id,
-        sender_id=user.id,
-        recipient_id=recipient_id,
-        body=body,
-        is_read=False,
-        created_at=now,
-    )
-    thread.updated_at = now
-    db.add(msg)
-    db.commit()
-    db.refresh(msg)
-    return _ser_chat_message(msg)
+    msg = _create_chat_message(db, thread, user.id, data.body)
+    payload = _ser_chat_message(msg)
+    event = {"type": "message", "thread_id": thread.id, "message": payload}
+    chat_ws_manager.notify_from_sync(msg.recipient_id, event)
+    chat_ws_manager.notify_from_sync(user.id, event)
+    return payload
+
+
+@app.websocket("/ws/chat")
+async def chat_websocket(ws: WebSocket, token: Optional[str] = Query(None)):
+    uid = user_id_from_token(token)
+    if uid is None:
+        await ws.close(code=1008)
+        return
+
+    db = SessionLocal()
+    try:
+        user = db.get(User, uid)
+        if not user:
+            await ws.close(code=1008)
+            return
+    finally:
+        db.close()
+
+    await chat_ws_manager.connect(uid, ws)
+    try:
+        await ws.send_json({"type": "connected", "user_id": uid})
+        while True:
+            data = await ws.receive_json()
+            if not isinstance(data, dict):
+                continue
+            msg_type = data.get("type")
+            if msg_type == "ping":
+                await ws.send_json({"type": "pong"})
+                continue
+
+            if msg_type == "send":
+                tid = data.get("thread_id")
+                body = data.get("body", "")
+                client_msg_id = data.get("client_msg_id")
+                if not isinstance(tid, int):
+                    await ws.send_json({"type": "error", "detail": "Invalid thread_id", "client_msg_id": client_msg_id})
+                    continue
+
+                def _do_send():
+                    s = SessionLocal()
+                    try:
+                        thread = _get_authorized_thread(s, tid, uid)
+                        created = _create_chat_message(s, thread, uid, str(body))
+                        return _ser_chat_message(created)
+                    finally:
+                        s.close()
+
+                try:
+                    payload = await asyncio.to_thread(_do_send)
+                except HTTPException as exc:
+                    await ws.send_json({"type": "error", "detail": exc.detail, "client_msg_id": client_msg_id})
+                    continue
+
+                event = {
+                    "type": "message",
+                    "thread_id": tid,
+                    "message": payload,
+                    "client_msg_id": client_msg_id,
+                }
+                await chat_ws_manager.send_to_user(payload["recipient_id"], {"type": "message", "thread_id": tid, "message": payload})
+                await chat_ws_manager.send_to_user(uid, event)
+
+            elif msg_type == "mark_read":
+                tid = data.get("thread_id")
+                if not isinstance(tid, int):
+                    continue
+
+                def _do_read():
+                    s = SessionLocal()
+                    try:
+                        thread = _get_authorized_thread(s, tid, uid)
+                        read_ids = _mark_messages_read_for_user(s, thread.id, uid)
+                        peer_id = thread.user_two_id if thread.user_one_id == uid else thread.user_one_id
+                        return read_ids, peer_id
+                    finally:
+                        s.close()
+
+                try:
+                    read_ids, peer_id = await asyncio.to_thread(_do_read)
+                except HTTPException:
+                    continue
+                if read_ids:
+                    await chat_ws_manager.send_to_user(
+                        peer_id,
+                        {
+                            "type": "read",
+                            "thread_id": tid,
+                            "reader_id": uid,
+                            "message_ids": read_ids,
+                        },
+                    )
+    except WebSocketDisconnect:
+        pass
+    finally:
+        chat_ws_manager.disconnect(uid, ws)

@@ -23,7 +23,7 @@ UPLOAD_DIR = (
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MAX_UPLOAD_SIZE = 100 * 1024 * 1024  # 100 MB
-ALLOWED_EXTENSIONS = {".m4a", ".mp3", ".wav", ".aac", ".amr", ".3gp", ".ogg", ".opus", ".flac"}
+ALLOWED_EXTENSIONS = {".m4a", ".mp3", ".wav", ".aac", ".amr", ".3gp", ".ogg", ".opus", ".flac", ".mp4", ".webm"}
 
 _raw_cors = os.getenv("CORS_ORIGINS", "*")
 CORS_ORIGINS = [o.strip() for o in _raw_cors.split(",") if o.strip()] or ["*"]

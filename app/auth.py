@@ -68,6 +68,17 @@ def find_user(db: Session, identifier: str) -> Optional[User]:
     return db.query(User).filter(or_(*[User.phone == v for v in variants])).first()
 
 
+def user_id_from_token(raw: Optional[str]) -> Optional[int]:
+    if not raw:
+        return None
+    try:
+        payload = jwt.decode(raw, SECRET_KEY, algorithms=[ALGORITHM])
+    except jwt.PyJWTError:
+        return None
+    uid = payload.get("id")
+    return int(uid) if uid is not None else None
+
+
 def current_user(
     authorization: Optional[str] = Header(None),
     token: Optional[str] = Query(None),
@@ -76,14 +87,9 @@ def current_user(
     raw = authorization[7:] if authorization and authorization.startswith("Bearer ") else token
     if not raw:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    try:
-        payload = jwt.decode(raw, SECRET_KEY, algorithms=[ALGORITHM])
-    except jwt.PyJWTError:
-        raise HTTPException(status_code=401, detail="Invalid or expired token")
-
-    user_id = payload.get("id")
+    user_id = user_id_from_token(raw)
     if user_id is None:
-        raise HTTPException(status_code=401, detail="Invalid token payload")
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
 
     user = db.get(User, user_id)
     if not user:

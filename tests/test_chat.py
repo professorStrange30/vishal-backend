@@ -133,6 +133,42 @@ class TwoPersonChatTests(unittest.TestCase):
         self.assertEqual(len(inc_msgs), 1)
         self.assertEqual(inc_msgs[0]["body"], "Hi Alice!")
 
+    def test_websocket_realtime_chat(self) -> None:
+        admin = self._login("admin@test.io")
+        alice = self._login("alice@test.io")
+        h_admin = {"Authorization": f"Bearer {admin['token']}"}
+
+        t_res = self.client.post(f"/api/chat/threads/with/{alice['user']['id']}", headers=h_admin)
+        self.assertEqual(t_res.status_code, 200)
+        thread_id = t_res.json()["id"]
+
+        with (
+            self.client.websocket_connect(f"/ws/chat?token={admin['token']}") as ws_admin,
+            self.client.websocket_connect(f"/ws/chat?token={alice['token']}") as ws_alice,
+        ):
+            self.assertEqual(ws_admin.receive_json()["type"], "connected")
+            self.assertEqual(ws_alice.receive_json()["type"], "connected")
+
+            ws_admin.send_json({
+                "type": "send",
+                "thread_id": thread_id,
+                "body": "Instant WS hello",
+                "client_msg_id": -1,
+            })
+
+            alice_ev = ws_alice.receive_json()
+            admin_ev = ws_admin.receive_json()
+            self.assertEqual(alice_ev["type"], "message")
+            self.assertEqual(alice_ev["message"]["body"], "Instant WS hello")
+            self.assertEqual(admin_ev["type"], "message")
+            self.assertEqual(admin_ev["client_msg_id"], -1)
+
+            ws_alice.send_json({"type": "mark_read", "thread_id": thread_id})
+            read_ev = ws_admin.receive_json()
+            self.assertEqual(read_ev["type"], "read")
+            self.assertEqual(read_ev["thread_id"], thread_id)
+            self.assertIn(alice_ev["message"]["id"], read_ev["message_ids"])
+
 
 if __name__ == "__main__":
     unittest.main()
